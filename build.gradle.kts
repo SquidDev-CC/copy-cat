@@ -1,13 +1,16 @@
+import java.io.StringReader
 import java.util.*
 
 plugins {
     java
     distribution
+    id("cc-tweaked.node")
+    id("cc-tweaked.teavm")
 }
 
 java {
     toolchain {
-        languageVersion.set(JavaLanguageVersion.of(17))
+        languageVersion.set(JavaLanguageVersion.of(25))
     }
 }
 
@@ -24,7 +27,13 @@ repositories {
     }
 }
 
-val filteredCCSources by tasks.registering(Sync::class) {
+val cctProperties = project.providers.fileContents(project.layout.projectDirectory.file("vendor/CC-Tweaked/gradle.properties")).asText.map {
+    val props = Properties()
+    props.load(StringReader(it))
+    props
+}
+
+val filteredCCSources = tasks.register<Sync>("filteredCCSources") {
     from("vendor/CC-Tweaked/projects/core-api/src/main/java")
     from("vendor/CC-Tweaked/projects/core/src/main/java")
     from("vendor/CC-Tweaked/projects/web/src/main/java") {
@@ -39,15 +48,13 @@ sourceSets {
         java.srcDir(filteredCCSources)
         resources.srcDir("vendor/CC-Tweaked/projects/core/src/main/resources")
     }
-    register("builder") {
-        java.srcDir("vendor/CC-Tweaked/projects/web/src/builder/java")
-        resources.srcDir("vendor/CC-Tweaked/projects/web/src/builder/resources")
-    }
 }
 
 dependencies {
+    compileOnly(libs.autoService)
+    annotationProcessor(libs.autoService)
+
     compileOnly(libs.bundles.annotations)
-    implementation(libs.asm)
     implementation(libs.cobalt)
     implementation(libs.fastutil)
     implementation(libs.guava)
@@ -56,46 +63,58 @@ dependencies {
     implementation(libs.netty.proxy)
     implementation(libs.netty.socks)
     implementation(libs.slf4j)
-    runtimeOnly(libs.teavm.core) // Contains the TeaVM runtime
+    implementation(libs.bundles.teavm.impl)
+    runtimeOnly(libs.bundles.teavm.runtime)
 
-    implementation(libs.bundles.teavm.api)
-
-    "builderCompileOnly"(libs.bundles.annotations)
-    "builderImplementation"(libs.bundles.teavm.tooling)
-    "builderImplementation"(libs.asm)
-    "builderImplementation"(libs.asm.commons)
+    teavm(libs.teavm.tooling)
 }
 
 tasks {
-    val teaVMOutput = layout.buildDirectory.dir("teaVM")
-
-    val compileTeaVM by registering(JavaExec::class) {
-        group = "build"
-        description = "Stitch all files together"
-
-        val propertiesFile = projectDir.resolve("vendor/CC-Tweaked/gradle.properties")
-
-        inputs.files(sourceSets.main.get().runtimeClasspath).withPropertyName("inputClasspath")
-        inputs.file(propertiesFile).withPropertyName("inputProperties")
-        outputs.dir(teaVMOutput).withPropertyName("output")
-
-        classpath = sourceSets["builder"].runtimeClasspath
-        jvmArguments.addAll(provider {
-            val properties = Properties().also { propertiesFile.inputStream().use(it::load) }
-
-            val main = sourceSets.main.get()
-            listOf(
-                "-Dcct.input=${main.output.classesDirs.asPath}",
-                "-Dcct.version=${properties["modVersion"]}",
-                "-Dcct.classpath=${main.runtimeClasspath.asPath}",
-                "-Dcct.output=${teaVMOutput.get().asFile.absolutePath}"
-            )
-        })
-        mainClass.set("cc.tweaked.web.builder.Builder")
-        javaLauncher.set(project.javaToolchains.launcherFor { languageVersion.set(java.toolchain.languageVersion) })
+    val bundleResources = register<cc.tweaked.gradle.node.JsArchive>("bundleResources") {
+        prefix = "data/computercraft/lua/"
+        version = cctProperties.map { it["version"] as String }
+        input.from("vendor/CC-Tweaked/projects/core/src/main/resources")
+        output = layout.buildDirectory.file("teaVM/resources.js")
     }
 
-    val genCssTypes by registering(Exec::class) {
+    val compileTeaVMJs = register<cc.tweaked.gradle.teavm.CompileTeaVM>("compileTeaVMJs") {
+        classpath = sourceSets.main.get().runtimeClasspath
+        mainClass = "cc.tweaked.web.Main"
+        minify = !project.hasProperty("noMinify")
+        output = layout.buildDirectory.file("teaVM/classes.js")
+    }
+
+    val compileTeaVMWasm = register<cc.tweaked.gradle.teavm.CompileTeaVM>("compileTeaVMWasm") {
+        classpath = sourceSets.main.get().runtimeClasspath
+        mainClass = "cc.tweaked.web.Main"
+        minify = !project.hasProperty("noMinify")
+        output = layout.buildDirectory.file("teaVM/classes.wasm")
+    }
+
+    val extractWasmModule = register<Copy>("extractWasmModule") {
+        group = LifecycleBasePlugin.BUILD_GROUP
+        description = "Extract our WASM runtime from the TeaVM jar"
+
+        from(
+            configurations.teavmResolvable.map { files ->
+                files.map {
+                    (if (it.isFile) zipTree(it) else fileTree(it))
+                        // We filter the tree now, then extract map to individual files, to ensure the Copy task writes the
+                        // files to the root, not to the org/teavm/... folder.
+                        .matching { include("org/teavm/backend/wasm/wasm-gc-module-runtime.js") }
+                        .elements
+                }
+            },
+        )
+
+        rename { "wasm-gc-runtime.js" }
+        into(layout.buildDirectory.dir("teaVM"))
+    }
+
+
+    val genCssTypes = register<Exec>("genCssTypes") {
+        dependsOn("npmInstall")
+
         group = "build"
         description = "Generates type stubs for CSS files"
 
@@ -105,12 +124,12 @@ tasks {
         commandLine("node", "tools/setup.js")
     }
 
-    val rollup by registering(Exec::class) {
+    val rollup = register<cc.tweaked.gradle.node.NpxExec>("rollup") {
         group = "build"
         description = "Combines multiple Javascript files into one"
 
         dependsOn(genCssTypes)
-        inputs.files(compileTeaVM).withPropertyName("teaVM")
+        inputs.files(bundleResources, compileTeaVMJs, compileTeaVMWasm, extractWasmModule).withPropertyName("teaVM")
         inputs.files(fileTree("src/web")).withPropertyName("sources")
         inputs.file("package-lock.json").withPropertyName("package-lock.json")
         inputs.file("rollup.config.js").withPropertyName("Rollup config")
@@ -118,7 +137,7 @@ tasks {
         outputs.files(fileTree(layout.buildDirectory.dir("web"))).withPropertyName("output")
         outputs.files(fileTree(layout.buildDirectory.dir("webMin"))).withPropertyName("outputMin")
 
-        commandLine("npx", "rollup", "-c")
+        args = listOf("npx", "rollup", "-c")
     }
 
     assemble { dependsOn(rollup) }

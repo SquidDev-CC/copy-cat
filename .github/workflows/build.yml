@@ -16,11 +16,8 @@ jobs:
     - name: 📥 Set up Java
       uses: actions/setup-java@v5
       with:
-        java-version: 17
+        java-version: 25
         distribution: 'temurin'
-
-    - name: 📥 Setup node.js
-      run: npm ci
 
     - name: ⚒️ Build
       run: ./gradlew assemble

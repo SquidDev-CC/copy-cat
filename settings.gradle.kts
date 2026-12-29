@@ -7,3 +7,5 @@ dependencyResolutionManagement {
         }
     }
 }
+
+includeBuild("vendor/CC-Tweaked/build-logic")
